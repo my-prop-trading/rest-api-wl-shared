@@ -13,6 +13,8 @@ use super::{
 
 pub struct AuthSessionMiddleware {
     sessions_reader: Arc<MyNoSqlDataReaderTcp<SessionEntity>>,
+    #[cfg(feature = "auth-middleware-writer-fallback")]
+    writer_fallback: Option<super::SessionWriterFallback>,
 }
 
 pub struct AuthApiKeyMiddleware {
@@ -21,7 +23,43 @@ pub struct AuthApiKeyMiddleware {
 
 impl AuthSessionMiddleware {
     pub fn new(sessions_reader: Arc<MyNoSqlDataReaderTcp<SessionEntity>>) -> Self {
-        Self { sessions_reader }
+        Self {
+            sessions_reader,
+            #[cfg(feature = "auth-middleware-writer-fallback")]
+            writer_fallback: None,
+        }
+    }
+
+    /// A token which is not in the reader is looked up on the MyNoSql server as well.
+    #[cfg(feature = "auth-middleware-writer-fallback")]
+    pub fn with_writer_fallback(
+        sessions_reader: Arc<MyNoSqlDataReaderTcp<SessionEntity>>,
+        writer_fallback: super::SessionWriterFallback,
+    ) -> Self {
+        Self {
+            sessions_reader,
+            writer_fallback: Some(writer_fallback),
+        }
+    }
+
+    async fn find_session(&self, session_token: &str) -> Option<Arc<SessionEntity>> {
+        let session = self
+            .sessions_reader
+            .get_entity(&SessionEntity::get_pk(), session_token);
+
+        if session.is_some() {
+            return session;
+        }
+
+        #[cfg(feature = "auth-middleware-writer-fallback")]
+        if let Some(writer_fallback) = &self.writer_fallback {
+            return writer_fallback
+                .get_session(session_token)
+                .await
+                .map(Arc::new);
+        }
+
+        None
     }
 }
 
@@ -45,9 +83,7 @@ impl HttpServerMiddleware for AuthSessionMiddleware {
 
         let session_id = session_token.unwrap();
 
-        let token_entity = self
-            .sessions_reader
-            .get_entity(&SessionEntity::get_pk(), session_id);
+        let token_entity = self.find_session(session_id).await;
 
         if token_entity.is_none() {
             return None;
