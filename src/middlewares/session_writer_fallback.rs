@@ -3,7 +3,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
         Arc,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use service_sdk::{
@@ -79,21 +79,36 @@ impl SessionWriterFallback {
             .writer
             .get_entity(SESSION_PARTITION_KEY_VALUE, session_token, None);
 
-        match tokio::time::timeout(READ_TIMEOUT, read).await {
+        // Every read of the server is logged with its duration, so the logs tell how often the
+        // fallback runs, how often it finds the session and what a read costs.
+        let started = Instant::now();
+        let result = tokio::time::timeout(READ_TIMEOUT, read).await;
+        let elapsed_ms = started.elapsed().as_millis().to_string();
+
+        match result {
             Ok(Ok(Some(session))) => {
                 LOGGER.write_info(
                     "SessionWriterFallback",
                     "Session is not in the reader yet, found on the server",
-                    LogEventCtx::new().add("client_id", &session.trader_id),
+                    LogEventCtx::new()
+                        .add("client_id", &session.trader_id)
+                        .add("elapsed_ms", elapsed_ms),
                 );
                 Some(session)
             }
-            Ok(Ok(None)) => None,
+            Ok(Ok(None)) => {
+                LOGGER.write_info(
+                    "SessionWriterFallback",
+                    "Session is not on the server either",
+                    LogEventCtx::new().add("elapsed_ms", elapsed_ms),
+                );
+                None
+            }
             Ok(Err(err)) => {
                 LOGGER.write_warning(
                     "SessionWriterFallback",
                     format!("Failed to read the session from the server: {:?}", err),
-                    LogEventCtx::new(),
+                    LogEventCtx::new().add("elapsed_ms", elapsed_ms),
                 );
                 None
             }
