@@ -26,6 +26,10 @@ const READ_TIMEOUT: Duration = Duration::from_secs(2);
 /// another region gets it later still. A token which RefreshToken has just issued is on the
 /// server, but it can be missing from the reader for about a second. Without this fallback it
 /// is refused with 401 during that time (PROP25-3123).
+///
+/// MyNoSqlWriter must name the server and namespace which hold `sessionsentites`. The writer of
+/// the SDK logs the url of a request which the server refuses with 400 (a table it does not
+/// have, for one), and that url carries the token.
 pub struct SessionWriterFallback {
     settings: Arc<dyn MyNoSqlWriterSettings + Send + Sync + 'static>,
     writer: MyNoSqlDataWriter<SessionEntity>,
@@ -49,9 +53,15 @@ impl SessionWriterFallback {
     }
 
     /// The session of the token as the server has it. None when the server has no such
-    /// session, when the read fails or takes too long, or when MyNoSqlWriter is empty. The
-    /// token is never logged: it grants access.
+    /// session, when the read fails or takes too long, or when MyNoSqlWriter is empty. This
+    /// code never logs the token: it grants access.
     pub async fn get_session(&self, session_token: &str) -> Option<SessionEntity> {
+        // An empty row key does not name a row: the server could answer it with the whole
+        // partition, which the writer can not read as one session.
+        if session_token.trim().is_empty() {
+            return None;
+        }
+
         // The setting is read at every use, so it can be filled in without a restart. An
         // empty one means the fallback is not configured: the token is refused as before.
         if self.settings.get_url().await.trim().is_empty() {
