@@ -115,6 +115,21 @@ pub enum ApiResultStatus {
 
     FreeTrialNameRequired = -113,
 
+    // PROP25-2928 Email verification
+    /// The client has not confirmed the email; the route is closed until then.
+    EmailNotVerified = -120,
+
+    EmailAlreadyVerified = -121,
+
+    /// The confirmation link is unknown, expired or replaced by a newer one.
+    EmailVerificationLinkExpired = -122,
+
+    /// Too early to send a new link; `data` carries `secondsLeft`.
+    EmailVerificationResendCooldown = -123,
+
+    /// The daily limit of new links is used up; `data` carries `secondsLeft`.
+    EmailVerificationResendLimitReached = -124,
+
     RequestIsNoValid = -200,
 
     AmountExceedsMax = -201,
@@ -389,6 +404,31 @@ impl my_http_utils::schema::data_types::DataTypeProvider for ApiResultStatus {
                     description: "First and last name are needed to start a Free Trial",
                 },
                 HttpEnumCase {
+                    id: Self::EmailNotVerified as i16,
+                    value: "EmailNotVerified",
+                    description: "The client has not confirmed the email",
+                },
+                HttpEnumCase {
+                    id: Self::EmailAlreadyVerified as i16,
+                    value: "EmailAlreadyVerified",
+                    description: "The email is already confirmed",
+                },
+                HttpEnumCase {
+                    id: Self::EmailVerificationLinkExpired as i16,
+                    value: "EmailVerificationLinkExpired",
+                    description: "The confirmation link is unknown, expired or replaced by a newer one",
+                },
+                HttpEnumCase {
+                    id: Self::EmailVerificationResendCooldown as i16,
+                    value: "EmailVerificationResendCooldown",
+                    description: "Too early to send a new confirmation link; data.secondsLeft",
+                },
+                HttpEnumCase {
+                    id: Self::EmailVerificationResendLimitReached as i16,
+                    value: "EmailVerificationResendLimitReached",
+                    description: "The daily limit of confirmation links is used up; data.secondsLeft",
+                },
+                HttpEnumCase {
                     id: Self::UserHasOpenPositions as i16,
                     value: "UserHasOpenPositions",
                     description: "UserHasOpenPositions",
@@ -519,6 +559,11 @@ impl ApiResultStatus {
             ApiResultStatus::FreeTrialNotEligible => 400,
             ApiResultStatus::FreeTrialBlockedCountry => 400,
             ApiResultStatus::FreeTrialNameRequired => 400,
+            ApiResultStatus::EmailNotVerified => 403,
+            ApiResultStatus::EmailAlreadyVerified => 400,
+            ApiResultStatus::EmailVerificationLinkExpired => 400,
+            ApiResultStatus::EmailVerificationResendCooldown => 400,
+            ApiResultStatus::EmailVerificationResendLimitReached => 400,
         }
     }
 }
