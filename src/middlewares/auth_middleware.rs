@@ -4,15 +4,17 @@ use std::sync::Arc;
 use my_http_server::{HttpContext, HttpFailResult, HttpOkResult, HttpServerMiddleware};
 use service_sdk::my_no_sql_sdk::reader::MyNoSqlDataReaderTcp;
 
-use crate::KV_BRAND_ID;
+use crate::{KV_BRAND_ID, KV_SESSION_ID};
 
 use super::{
-    GetSessionApiKey, GetSessionToken, OpenApiKeyEntity, SessionEntity,
-    TradingPlatformRequestCredentials,
+    looks_like_jwt, GetSessionApiKey, GetSessionToken, JwtRequestCredentials, JwtVerifier,
+    OpenApiKeyEntity, SessionEntity, TradingPlatformRequestCredentials,
 };
 
 pub struct AuthSessionMiddleware {
     sessions_reader: Arc<MyNoSqlDataReaderTcp<SessionEntity>>,
+    /// PROP25-3131: None = the service was not given JWT settings, JWT tokens are refused.
+    jwt: Option<Arc<JwtVerifier>>,
 }
 
 pub struct AuthApiKeyMiddleware {
@@ -21,7 +23,16 @@ pub struct AuthApiKeyMiddleware {
 
 impl AuthSessionMiddleware {
     pub fn new(sessions_reader: Arc<MyNoSqlDataReaderTcp<SessionEntity>>) -> Self {
-        Self { sessions_reader }
+        Self {
+            sessions_reader,
+            jwt: None,
+        }
+    }
+
+    /// PROP25-3131: accept JWT access tokens as well; the opaque session tokens keep working.
+    pub fn with_jwt(mut self, jwt: Arc<JwtVerifier>) -> Self {
+        self.jwt = Some(jwt);
+        self
     }
 }
 
@@ -44,6 +55,27 @@ impl HttpServerMiddleware for AuthSessionMiddleware {
         }
 
         let session_id = session_token.unwrap();
+
+        // PROP25-3131: a JWT is checked here and never looked up; an opaque token has no dot.
+        if looks_like_jwt(session_id) {
+            let Some(jwt) = &self.jwt else {
+                return None;
+            };
+
+            let Ok(verified) = jwt.verify(session_id).await else {
+                return None;
+            };
+
+            ctx.request
+                .set_key_value(KV_BRAND_ID.to_string(), verified.brand_id.into_bytes());
+            ctx.request
+                .set_key_value(KV_SESSION_ID.to_string(), verified.session_id.into_bytes());
+            ctx.credentials = Some(Box::new(JwtRequestCredentials {
+                client_id: verified.client_id,
+            }));
+
+            return None;
+        }
 
         let token_entity = self
             .sessions_reader

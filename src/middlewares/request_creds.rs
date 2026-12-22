@@ -17,6 +17,21 @@ impl TradingPlatformRequestCredentials {
     }
 }
 
+/// PROP25-3131: the client of a verified JWT access token.
+pub struct JwtRequestCredentials {
+    pub client_id: String,
+}
+
+impl RequestCredentials for JwtRequestCredentials {
+    fn get_id(&self) -> &str {
+        &self.client_id
+    }
+
+    fn get_claims<'s>(&'s self) -> Option<Vec<my_http_server::RequestClaim<'s>>> {
+        None
+    }
+}
+
 impl RequestCredentials for TradingPlatformRequestCredentials {
     fn get_id(&self) -> &str {
         &self.session_entity.get_id()
