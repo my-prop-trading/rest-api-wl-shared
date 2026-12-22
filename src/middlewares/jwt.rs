@@ -16,7 +16,7 @@
 //! token right before a refresh is routine.
 
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     sync::{Arc, Mutex, RwLock},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -34,6 +34,10 @@ const MAX_TOKEN_LEN: usize = 4096;
 pub const JWT_TYPE: &str = "at+jwt";
 
 const REPORT_INTERVAL: Duration = Duration::from_secs(60);
+
+/// The settings line is repeated this often (besides start and every change): the rollout checks
+/// it from every service, and a long-running service must show it without a restart.
+const SETTINGS_LINE_EVERY_REPORTS: u64 = 10;
 
 /// What the service reads from its settings for the JWT check.
 #[derive(Debug, Clone, Default)]
@@ -100,8 +104,13 @@ impl JwtRejection {
     }
 }
 
+/// `iss` and `aud` as plain strings: the library also accepts arrays (any element matching), and
+/// a token naming several audiences must not pass as ours.
 #[derive(Deserialize)]
+#[allow(dead_code)] // iss and aud are checked by the library; declared here to refuse arrays
 struct Claims {
+    iss: String,
+    aud: String,
     sub: String,
     brand: String,
     sid: String,
@@ -119,6 +128,8 @@ struct KeySet {
     /// The settings value the keys were last taken from (or refused).
     raw: Option<String>,
     keys: HashMap<String, DecodingKey>,
+    /// kid → the key bytes (base64url): a key replaced under the same kid is a change too.
+    fingerprints: BTreeMap<String, String>,
     /// What is wrong with the current settings value; repeated in the log once a minute.
     problem: Option<String>,
 }
@@ -138,6 +149,12 @@ pub struct JwtVerifier {
 
 impl JwtVerifier {
     pub fn new(provider: Arc<dyn JwtSettingsProvider>) -> Self {
+        // With both crypto features in one binary (feature unification) the library cannot pick a
+        // provider and panics on every token; fail at start instead, with a clear message.
+        if jsonwebtoken::crypto::CryptoProvider::try_get_default().is_none() {
+            panic!("jsonwebtoken has no crypto provider: exactly one of its features aws_lc_rs and rust_crypto must be enabled");
+        }
+
         Self {
             provider,
             key_set: RwLock::new(KeySet::default()),
@@ -151,10 +168,15 @@ impl JwtVerifier {
     pub fn start_background(self: &Arc<Self>) {
         let verifier = self.clone();
         tokio::spawn(async move {
+            let mut report_no: u64 = 0;
             loop {
                 let settings = verifier.provider.get_jwt_settings().await;
-                verifier.apply_public_keys(&settings.public_keys);
-                verifier.report(&settings);
+                let changed = verifier.apply_public_keys(&settings.public_keys);
+                verifier.report(
+                    &settings,
+                    changed || report_no % SETTINGS_LINE_EVERY_REPORTS == 0,
+                );
+                report_no += 1;
                 tokio::time::sleep(REPORT_INTERVAL).await;
             }
         });
@@ -175,7 +197,11 @@ impl JwtVerifier {
         settings: &JwtSettings,
         now: u64,
     ) -> Result<VerifiedJwt, JwtRejection> {
-        if settings.issuer.is_empty() || settings.audience.is_empty() {
+        // A missing lifetime would otherwise refuse every token as too long-lived.
+        if settings.issuer.is_empty()
+            || settings.audience.is_empty()
+            || settings.max_lifetime_seconds == 0
+        {
             return Err(JwtRejection::NotConfigured);
         }
 
@@ -238,18 +264,18 @@ impl JwtVerifier {
     }
 
     /// Takes the keys from a new settings value; see the module docs for when it is refused.
-    fn apply_public_keys(&self, raw: &str) {
+    /// Returns true when the value changed (applied or refused).
+    fn apply_public_keys(&self, raw: &str) -> bool {
         if self.key_set.read().unwrap().raw.as_deref() == Some(raw) {
-            return;
+            return false;
         }
 
         let mut key_set = self.key_set.write().unwrap();
         if key_set.raw.as_deref() == Some(raw) {
-            return;
+            return false;
         }
 
-        let (keys, invalid) = parse_public_keys(raw);
-        let old_kids: BTreeSet<String> = key_set.keys.keys().cloned().collect();
+        let (keys, fingerprints, invalid) = parse_public_keys(raw);
         let first_read = key_set.raw.is_none();
         key_set.raw = Some(raw.to_string());
 
@@ -261,9 +287,10 @@ impl JwtVerifier {
                     "JwtPublicKeys is empty: JWT access tokens are not accepted",
                     LogEventCtx::new(),
                 );
-                return;
+                return true;
             }
 
+            let old_kids: BTreeSet<String> = key_set.fingerprints.keys().cloned().collect();
             let problem = if key_set.keys.is_empty() {
                 format!("JwtPublicKeys has no valid key; JWT access tokens are not accepted. {}", invalid.join("; "))
             } else {
@@ -275,11 +302,34 @@ impl JwtVerifier {
             };
             LOGGER.write_error(PROCESS, problem.clone(), LogEventCtx::new());
             key_set.problem = Some(problem);
-            return;
+            return true;
         }
 
-        let new_kids: BTreeSet<String> = keys.keys().cloned().collect();
+        if !first_read && key_set.fingerprints != fingerprints {
+            // Whoever can edit the variable can add or swap a key and sign any token: every
+            // change after the first read is a Warning, a key replaced under the same kid too.
+            let old = &key_set.fingerprints;
+            let added: BTreeSet<String> =
+                fingerprints.keys().filter(|k| !old.contains_key(*k)).cloned().collect();
+            let removed: BTreeSet<String> =
+                old.keys().filter(|k| !fingerprints.contains_key(*k)).cloned().collect();
+            let replaced: BTreeSet<String> = fingerprints
+                .iter()
+                .filter(|(k, v)| old.get(*k).is_some_and(|old_v| old_v != *v))
+                .map(|(k, _)| k.clone())
+                .collect();
+            LOGGER.write_warning(
+                PROCESS,
+                "The set of JWT public keys changed",
+                LogEventCtx::new()
+                    .add("added", join(&added))
+                    .add("removed", join(&removed))
+                    .add("replaced", join(&replaced)),
+            );
+        }
+
         key_set.keys = keys;
+        key_set.fingerprints = fingerprints;
         key_set.problem = if invalid.is_empty() {
             None
         } else {
@@ -288,19 +338,10 @@ impl JwtVerifier {
             Some(problem)
         };
 
-        if !first_read && !old_kids.is_empty() && old_kids != new_kids {
-            // Whoever can edit the variable can add a key of their own and sign any token.
-            LOGGER.write_warning(
-                PROCESS,
-                "The set of JWT public keys changed",
-                LogEventCtx::new()
-                    .add("added", join(&new_kids.difference(&old_kids).cloned().collect()))
-                    .add("removed", join(&old_kids.difference(&new_kids).cloned().collect())),
-            );
-        }
+        true
     }
 
-    fn report(&self, settings: &JwtSettings) {
+    fn report(&self, settings: &JwtSettings, with_settings_line: bool) {
         let (kids, problem) = {
             let key_set = self.key_set.read().unwrap();
             let kids: BTreeSet<String> = key_set.keys.keys().cloned().collect();
@@ -308,14 +349,18 @@ impl JwtVerifier {
         };
 
         // The rollout checks this line from every service before switching JWT on.
-        LOGGER.write_info(
+        if with_settings_line {
+            LOGGER.write_info(
             PROCESS,
             "JWT check settings",
             LogEventCtx::new()
                 .add("known_kids", join(&kids))
                 .add("iss", &settings.issuer)
-                .add("aud", &settings.audience),
-        );
+                .add("aud", &settings.audience)
+                .add("clock_leeway_seconds", settings.clock_leeway_seconds.to_string())
+                .add("max_lifetime_seconds", settings.max_lifetime_seconds.to_string()),
+            );
+        }
 
         if let Some(problem) = problem {
             LOGGER.write_error(PROCESS, problem, LogEventCtx::new());
@@ -392,8 +437,11 @@ fn check_header(header: &Header) -> Result<&str, JwtRejection> {
 
 /// Parses `"<kid>=<base64 key>;..."` entry by entry; returns the valid keys and a description of
 /// every invalid entry (never the key itself).
-fn parse_public_keys(raw: &str) -> (HashMap<String, DecodingKey>, Vec<String>) {
+fn parse_public_keys(
+    raw: &str,
+) -> (HashMap<String, DecodingKey>, BTreeMap<String, String>, Vec<String>) {
     let mut keys = HashMap::new();
+    let mut fingerprints = BTreeMap::new();
     let mut invalid = Vec::new();
 
     for (no, entry) in raw
@@ -426,6 +474,7 @@ fn parse_public_keys(raw: &str) -> (HashMap<String, DecodingKey>, Vec<String>) {
         let x = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&bytes);
         match DecodingKey::from_ed_components(&x) {
             Ok(decoding_key) => {
+                fingerprints.insert(kid.to_string(), x.clone());
                 if keys.insert(kid.to_string(), decoding_key).is_some() {
                     invalid.push(format!("kid {kid}: repeated, the last one is used"));
                 }
@@ -434,7 +483,7 @@ fn parse_public_keys(raw: &str) -> (HashMap<String, DecodingKey>, Vec<String>) {
         }
     }
 
-    (keys, invalid)
+    (keys, fingerprints, invalid)
 }
 
 fn decode_base64(value: &str) -> Option<Vec<u8>> {
@@ -543,7 +592,7 @@ mod tests {
 
     fn verifier_with(public_keys: &str) -> JwtVerifier {
         let verifier = JwtVerifier::new(Arc::new(TestProvider));
-        verifier.apply_public_keys(public_keys);
+        let _ = verifier.apply_public_keys(public_keys);
         verifier
     }
 
@@ -683,6 +732,30 @@ mod tests {
             Err(JwtRejection::WrongIssuerOrAudience)
         );
 
+        #[derive(Serialize)]
+        struct ArrayAudience<'s> {
+            iss: &'s str,
+            aud: Vec<&'s str>,
+            sub: &'s str,
+            brand: &'s str,
+            sid: &'s str,
+            iat: u64,
+            exp: u64,
+        }
+        let several_audiences = ArrayAudience {
+            iss: "prop-auth-alpha",
+            aud: vec!["backoffice", "prop-client-api"],
+            sub: "admin-1",
+            brand: "b",
+            sid: "s",
+            iat: now,
+            exp: now + 90,
+        };
+        assert_eq!(
+            check(&verifier, &settings, &sign(&header("k"), &several_audiences, &key)),
+            Err(JwtRejection::Malformed)
+        );
+
         let mut other_audience = claims(now);
         other_audience.aud = "backoffice";
         assert_eq!(
@@ -737,6 +810,13 @@ mod tests {
             check(&verifier_with(&no_issuer.public_keys), &no_issuer, &token),
             Err(JwtRejection::NotConfigured)
         );
+
+        let mut no_lifetime = settings(public_entry("k", &key));
+        no_lifetime.max_lifetime_seconds = 0;
+        assert_eq!(
+            check(&verifier_with(&no_lifetime.public_keys), &no_lifetime, &token),
+            Err(JwtRejection::NotConfigured)
+        );
     }
 
     #[test]
@@ -751,16 +831,21 @@ mod tests {
         let new_token = sign(&header("new"), &claims(now), &new);
 
         // A typo: no valid key at all → the working keys stay.
-        verifier.apply_public_keys("old=@@@;new");
+        let _ = verifier.apply_public_keys("old=@@@;new");
         assert!(check(&verifier, &s, &old_token).is_ok());
         assert!(check(&verifier, &s, &new_token).is_ok());
 
         // Emptied by mistake → the working keys stay as well.
-        verifier.apply_public_keys("");
+        let _ = verifier.apply_public_keys("");
         assert!(check(&verifier, &s, &old_token).is_ok());
 
+        // A key swapped under the same kid applies (and is a change, logged as a Warning).
+        let attacker = new_key();
+        assert!(verifier.apply_public_keys(&format!("{};{}", public_entry("old", &attacker), public_entry("new", &new))));
+        assert_eq!(check(&verifier, &s, &old_token), Err(JwtRejection::BadSignature));
+
         // Emergency rotation: the old key is removed and that applies at once.
-        verifier.apply_public_keys(&public_entry("new", &new));
+        let _ = verifier.apply_public_keys(&public_entry("new", &new));
         assert_eq!(check(&verifier, &s, &old_token), Err(JwtRejection::UnknownKid));
         assert!(check(&verifier, &s, &new_token).is_ok());
     }
@@ -774,7 +859,8 @@ mod tests {
         );
         let raw = format!("{}; {} ;bad;k3=AAAA;=x", public_entry("k1", &key), url_safe);
 
-        let (keys, invalid) = parse_public_keys(&raw);
+        let (keys, fingerprints, invalid) = parse_public_keys(&raw);
+        assert_eq!(fingerprints.len(), 2);
 
         assert_eq!(keys.len(), 2);
         assert!(keys.contains_key("k1") && keys.contains_key("k2"));
