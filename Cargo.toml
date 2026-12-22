@@ -1,13 +1,19 @@
 [package]
 name = "rest-api-wl-shared"
-version = "9.11.0"
+version = "9.12.0"
 edition = "2021"
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [features]
 default = []
-auth-middleware = ["service-sdk/my-nosql-data-reader-sdk"]
+# PROP25-3131: JWT access tokens are checked by the same middleware, so a service with the
+# middleware always has the check (one built without it would refuse every JWT).
+auth-middleware = [
+    "service-sdk/my-nosql-data-reader-sdk",
+    "dep:jsonwebtoken",
+    "dep:tokio",
+]
 # The auth middleware looks up a token which is not in the reader on the MyNoSql server.
 auth-middleware-writer-fallback = [
     "auth-middleware",
@@ -32,7 +38,11 @@ rust-common = { tag = "0.1.1", git = "https://github.com/MyJetTools/rust-common"
     "country-code",
 ] }
 
-tokio = { version = "1", features = ["time"], optional = true }
+tokio = { version = "1", features = ["time", "rt"], optional = true }
+# PROP25-3131: exact version (supply chain); aws-lc-rs is already in every service through rustls.
+jsonwebtoken = { version = "=12.0.0", default-features = false, features = [
+    "aws_lc_rs",
+], optional = true }
 regex = "1.5.4"
 base64 = "0.22"
 uuid = "1"
@@ -43,3 +53,7 @@ serde = { version = "*", features = ["derive"] }
 serde_repr = "*"
 serde_json = "*"
 async-trait = "*"
+
+[dev-dependencies]
+# PROP25-3131 tests sign tokens with generated Ed25519 keys.
+aws-lc-rs = "1"
