@@ -1,13 +1,18 @@
 [package]
 name = "rest-api-wl-shared"
-version = "9.0.2"
+version = "9.0.3"
 edition = "2021"
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [features]
 default = []
-auth-middleware = ["service-sdk/my-nosql-data-reader-sdk"]
+# PROP25-3131: JWT access tokens are checked by the same middleware.
+auth-middleware = [
+    "service-sdk/my-nosql-data-reader-sdk",
+    "dep:jsonwebtoken",
+    "dep:tokio",
+]
 
 
 [dependencies]
@@ -34,3 +39,13 @@ serde = { version = "*", features = ["derive"] }
 serde_repr = "*"
 serde_json = "*"
 async-trait = "*"
+base64 = "0.22"
+tokio = { version = "1", features = ["time", "rt"], optional = true }
+# PROP25-3131: exact version (supply chain); aws-lc-rs is already in every service through rustls.
+jsonwebtoken = { version = "=12.0.0", default-features = false, features = [
+    "aws_lc_rs",
+], optional = true }
+
+[dev-dependencies]
+# PROP25-3131 tests sign tokens with generated Ed25519 keys.
+aws-lc-rs = "1"

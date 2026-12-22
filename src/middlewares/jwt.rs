@@ -1,0 +1,790 @@
+//! PROP25-3131 Access tokens as JWT, verified here without asking anyone.
+//!
+//! auth-rest-api signs every access token with Ed25519; a service only holds the public keys.
+//! The check is strict on purpose: the algorithm is pinned (never taken from the token), the key
+//! comes only from our own settings by `kid`, and a header with anything but `typ`, `alg` and
+//! `kid` is refused, so no header field can make us fetch or trust another key.
+//!
+//! Settings are read through [`JwtSettingsProvider`] on every request, so a key rotation applies
+//! without a restart. The public keys are a plain string that this code parses, not a YAML map:
+//! a broken value then cannot break the settings file. A value without a single valid key does
+//! not replace a working key set (one typo in the shared variable must not turn into 401 for
+//! every client in every service); a value with at least one valid key applies at once, so
+//! removing a compromised key is never held back.
+//!
+//! Outcomes are counted and reported once a minute instead of logged per request: an expired
+//! token right before a refresh is routine.
+
+use std::{
+    collections::{BTreeSet, HashMap},
+    sync::{Arc, Mutex, RwLock},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use base64::Engine;
+use jsonwebtoken::{errors::ErrorKind, Algorithm, DecodingKey, Header, Validation};
+use serde::Deserialize;
+use service_sdk::my_logger::{LogEventCtx, LOGGER};
+
+const PROCESS: &str = "JwtVerifier";
+
+/// A JWT of ours is about 400 bytes; anything far longer is not one.
+const MAX_TOKEN_LEN: usize = 4096;
+
+pub const JWT_TYPE: &str = "at+jwt";
+
+const REPORT_INTERVAL: Duration = Duration::from_secs(60);
+
+/// What the service reads from its settings for the JWT check.
+#[derive(Debug, Clone, Default)]
+pub struct JwtSettings {
+    /// `"<kid>=<base64 Ed25519 public key>;<kid>=<...>"`; standard or url-safe base64.
+    pub public_keys: String,
+    /// The expected `iss`, e.g. `prop-auth-prod`.
+    pub issuer: String,
+    /// The expected `aud`, e.g. `prop-client-api`.
+    pub audience: String,
+    /// Allowed clock difference with the issuing host for `exp` and `iat`.
+    pub clock_leeway_seconds: u64,
+    /// A token whose `exp - iat` is longer is refused: auth never issues such tokens.
+    pub max_lifetime_seconds: u64,
+}
+
+/// Implemented by the service over its settings reader, read at use (not copied at start).
+#[async_trait::async_trait]
+pub trait JwtSettingsProvider: Send + Sync + 'static {
+    async fn get_jwt_settings(&self) -> JwtSettings;
+}
+
+/// A token that passed every check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedJwt {
+    pub client_id: String,
+    pub brand_id: String,
+    pub session_id: String,
+    pub kid: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum JwtRejection {
+    Malformed,
+    NotConfigured,
+    UnknownKid,
+    BadSignature,
+    Expired,
+    WrongIssuerOrAudience,
+    IatInFuture,
+    LifetimeTooLong,
+}
+
+impl JwtRejection {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Malformed => "malformed",
+            Self::NotConfigured => "not_configured",
+            Self::UnknownKid => "unknown_kid",
+            Self::BadSignature => "bad_signature",
+            Self::Expired => "expired",
+            Self::WrongIssuerOrAudience => "wrong_iss_or_aud",
+            Self::IatInFuture => "iat_in_future",
+            Self::LifetimeTooLong => "lifetime_too_long",
+        }
+    }
+
+    /// Never routine: a forged token, a key that is not deployed, or a clock that drifted.
+    fn is_suspicious(&self) -> bool {
+        matches!(
+            self,
+            Self::UnknownKid | Self::BadSignature | Self::IatInFuture | Self::LifetimeTooLong
+        )
+    }
+}
+
+#[derive(Deserialize)]
+struct Claims {
+    sub: String,
+    brand: String,
+    sid: String,
+    iat: u64,
+    exp: u64,
+}
+
+/// Looks like a JWT (three dot-separated parts). An opaque session token never has a dot.
+pub fn looks_like_jwt(token: &str) -> bool {
+    token.bytes().filter(|b| *b == b'.').count() == 2
+}
+
+#[derive(Default)]
+struct KeySet {
+    /// The settings value the keys were last taken from (or refused).
+    raw: Option<String>,
+    keys: HashMap<String, DecodingKey>,
+    /// What is wrong with the current settings value; repeated in the log once a minute.
+    problem: Option<String>,
+}
+
+#[derive(Default)]
+struct Stats {
+    accepted_by_kid: HashMap<String, u64>,
+    rejected: HashMap<JwtRejection, u64>,
+    max_iat_skew_seconds: u64,
+}
+
+pub struct JwtVerifier {
+    provider: Arc<dyn JwtSettingsProvider>,
+    key_set: RwLock<KeySet>,
+    stats: Mutex<Stats>,
+}
+
+impl JwtVerifier {
+    pub fn new(provider: Arc<dyn JwtSettingsProvider>) -> Self {
+        Self {
+            provider,
+            key_set: RwLock::new(KeySet::default()),
+            stats: Mutex::new(Stats::default()),
+        }
+    }
+
+    /// Reads the settings at once (so the key set is logged at start) and then once a minute:
+    /// picks up a changed key set even without requests, repeats a settings problem until it is
+    /// fixed, and reports the counts.
+    pub fn start_background(self: &Arc<Self>) {
+        let verifier = self.clone();
+        tokio::spawn(async move {
+            loop {
+                let settings = verifier.provider.get_jwt_settings().await;
+                verifier.apply_public_keys(&settings.public_keys);
+                verifier.report(&settings);
+                tokio::time::sleep(REPORT_INTERVAL).await;
+            }
+        });
+    }
+
+    pub async fn verify(&self, token: &str) -> Result<VerifiedJwt, JwtRejection> {
+        let settings = self.provider.get_jwt_settings().await;
+        self.apply_public_keys(&settings.public_keys);
+
+        let result = self.verify_with(token, &settings, now_seconds());
+        self.count(&result);
+        result
+    }
+
+    fn verify_with(
+        &self,
+        token: &str,
+        settings: &JwtSettings,
+        now: u64,
+    ) -> Result<VerifiedJwt, JwtRejection> {
+        if settings.issuer.is_empty() || settings.audience.is_empty() {
+            return Err(JwtRejection::NotConfigured);
+        }
+
+        if token.len() > MAX_TOKEN_LEN {
+            return Err(JwtRejection::Malformed);
+        }
+
+        let header = jsonwebtoken::decode_header(token).map_err(|_| JwtRejection::Malformed)?;
+        let kid = check_header(&header)?;
+
+        let key_set = self.key_set.read().unwrap();
+        if key_set.keys.is_empty() {
+            return Err(JwtRejection::NotConfigured);
+        }
+        let key = key_set.keys.get(kid).ok_or(JwtRejection::UnknownKid)?;
+
+        let mut validation = Validation::new(Algorithm::EdDSA);
+        validation.leeway = settings.clock_leeway_seconds;
+        validation.validate_exp = true;
+        validation.validate_nbf = false;
+        validation.validate_aud = true;
+        validation.set_issuer(&[settings.issuer.as_str()]);
+        validation.set_audience(&[settings.audience.as_str()]);
+        validation.set_required_spec_claims(&["exp", "iat", "iss", "aud", "sub"]);
+
+        let data = jsonwebtoken::decode::<Claims>(token, key, &validation).map_err(|err| {
+            match err.kind() {
+                ErrorKind::InvalidSignature => JwtRejection::BadSignature,
+                ErrorKind::ExpiredSignature => JwtRejection::Expired,
+                ErrorKind::InvalidIssuer | ErrorKind::InvalidAudience => {
+                    JwtRejection::WrongIssuerOrAudience
+                }
+                _ => JwtRejection::Malformed,
+            }
+        })?;
+        drop(key_set);
+
+        let claims = data.claims;
+
+        // The library does not look at `iat` at all.
+        if claims.iat > now + settings.clock_leeway_seconds {
+            self.note_iat_skew(claims.iat - now);
+            return Err(JwtRejection::IatInFuture);
+        }
+
+        if claims.exp < claims.iat || claims.exp - claims.iat > settings.max_lifetime_seconds {
+            return Err(JwtRejection::LifetimeTooLong);
+        }
+
+        if claims.sub.is_empty() || claims.brand.is_empty() || claims.sid.is_empty() {
+            return Err(JwtRejection::Malformed);
+        }
+
+        Ok(VerifiedJwt {
+            client_id: claims.sub,
+            brand_id: claims.brand,
+            session_id: claims.sid,
+            kid: kid.to_string(),
+        })
+    }
+
+    /// Takes the keys from a new settings value; see the module docs for when it is refused.
+    fn apply_public_keys(&self, raw: &str) {
+        if self.key_set.read().unwrap().raw.as_deref() == Some(raw) {
+            return;
+        }
+
+        let mut key_set = self.key_set.write().unwrap();
+        if key_set.raw.as_deref() == Some(raw) {
+            return;
+        }
+
+        let (keys, invalid) = parse_public_keys(raw);
+        let old_kids: BTreeSet<String> = key_set.keys.keys().cloned().collect();
+        let first_read = key_set.raw.is_none();
+        key_set.raw = Some(raw.to_string());
+
+        if keys.is_empty() {
+            if raw.trim().is_empty() && key_set.keys.is_empty() {
+                key_set.problem = None;
+                LOGGER.write_warning(
+                    PROCESS,
+                    "JwtPublicKeys is empty: JWT access tokens are not accepted",
+                    LogEventCtx::new(),
+                );
+                return;
+            }
+
+            let problem = if key_set.keys.is_empty() {
+                format!("JwtPublicKeys has no valid key; JWT access tokens are not accepted. {}", invalid.join("; "))
+            } else {
+                format!(
+                    "JwtPublicKeys has no valid key; the previous keys [{}] stay in use. {}",
+                    join(&old_kids),
+                    invalid.join("; ")
+                )
+            };
+            LOGGER.write_error(PROCESS, problem.clone(), LogEventCtx::new());
+            key_set.problem = Some(problem);
+            return;
+        }
+
+        let new_kids: BTreeSet<String> = keys.keys().cloned().collect();
+        key_set.keys = keys;
+        key_set.problem = if invalid.is_empty() {
+            None
+        } else {
+            let problem = format!("JwtPublicKeys has invalid entries, skipped: {}", invalid.join("; "));
+            LOGGER.write_error(PROCESS, problem.clone(), LogEventCtx::new());
+            Some(problem)
+        };
+
+        if !first_read && !old_kids.is_empty() && old_kids != new_kids {
+            // Whoever can edit the variable can add a key of their own and sign any token.
+            LOGGER.write_warning(
+                PROCESS,
+                "The set of JWT public keys changed",
+                LogEventCtx::new()
+                    .add("added", join(&new_kids.difference(&old_kids).cloned().collect()))
+                    .add("removed", join(&old_kids.difference(&new_kids).cloned().collect())),
+            );
+        }
+    }
+
+    fn report(&self, settings: &JwtSettings) {
+        let (kids, problem) = {
+            let key_set = self.key_set.read().unwrap();
+            let kids: BTreeSet<String> = key_set.keys.keys().cloned().collect();
+            (kids, key_set.problem.clone())
+        };
+
+        // The rollout checks this line from every service before switching JWT on.
+        LOGGER.write_info(
+            PROCESS,
+            "JWT check settings",
+            LogEventCtx::new()
+                .add("known_kids", join(&kids))
+                .add("iss", &settings.issuer)
+                .add("aud", &settings.audience),
+        );
+
+        if let Some(problem) = problem {
+            LOGGER.write_error(PROCESS, problem, LogEventCtx::new());
+        }
+
+        let stats = std::mem::take(&mut *self.stats.lock().unwrap());
+        if stats.accepted_by_kid.is_empty() && stats.rejected.is_empty() {
+            return;
+        }
+
+        let mut ctx = LogEventCtx::new();
+        for (kid, count) in &stats.accepted_by_kid {
+            ctx = ctx.add(format!("accepted_{kid}"), count.to_string());
+        }
+        let mut suspicious = false;
+        for (reason, count) in &stats.rejected {
+            suspicious |= reason.is_suspicious();
+            ctx = ctx.add(format!("rejected_{}", reason.as_str()), count.to_string());
+        }
+        if stats.max_iat_skew_seconds > 0 {
+            ctx = ctx.add("max_iat_skew_seconds", stats.max_iat_skew_seconds.to_string());
+        }
+
+        if suspicious {
+            LOGGER.write_warning(PROCESS, "JWT checks in the last minute", ctx);
+        } else {
+            LOGGER.write_info(PROCESS, "JWT checks in the last minute", ctx);
+        }
+    }
+
+    fn count(&self, result: &Result<VerifiedJwt, JwtRejection>) {
+        let mut stats = self.stats.lock().unwrap();
+        match result {
+            Ok(verified) => *stats.accepted_by_kid.entry(verified.kid.clone()).or_default() += 1,
+            Err(reason) => *stats.rejected.entry(*reason).or_default() += 1,
+        }
+    }
+
+    fn note_iat_skew(&self, skew_seconds: u64) {
+        let mut stats = self.stats.lock().unwrap();
+        stats.max_iat_skew_seconds = stats.max_iat_skew_seconds.max(skew_seconds);
+    }
+}
+
+/// Only `typ`, `alg` and `kid`; returns the kid.
+fn check_header(header: &Header) -> Result<&str, JwtRejection> {
+    if header.alg != Algorithm::EdDSA || header.typ.as_deref() != Some(JWT_TYPE) {
+        return Err(JwtRejection::Malformed);
+    }
+
+    let has_other_fields = header.cty.is_some()
+        || header.jku.is_some()
+        || header.jwk.is_some()
+        || header.x5u.is_some()
+        || header.x5c.is_some()
+        || header.x5t.is_some()
+        || header.x5t_s256.is_some()
+        || header.crit.is_some()
+        || header.enc.is_some()
+        || header.zip.is_some()
+        || header.url.is_some()
+        || header.nonce.is_some()
+        || !header.extras.inner().is_empty();
+
+    if has_other_fields {
+        return Err(JwtRejection::Malformed);
+    }
+
+    match header.kid.as_deref() {
+        Some(kid) if !kid.is_empty() => Ok(kid),
+        _ => Err(JwtRejection::Malformed),
+    }
+}
+
+/// Parses `"<kid>=<base64 key>;..."` entry by entry; returns the valid keys and a description of
+/// every invalid entry (never the key itself).
+fn parse_public_keys(raw: &str) -> (HashMap<String, DecodingKey>, Vec<String>) {
+    let mut keys = HashMap::new();
+    let mut invalid = Vec::new();
+
+    for (no, entry) in raw
+        .split(|c| c == ';' || c == '\n')
+        .map(|x| x.trim())
+        .filter(|x| !x.is_empty())
+        .enumerate()
+    {
+        let Some((kid, key)) = entry.split_once('=') else {
+            invalid.push(format!("entry {}: no '='", no + 1));
+            continue;
+        };
+        let (kid, key) = (kid.trim(), key.trim());
+
+        if kid.is_empty() {
+            invalid.push(format!("entry {}: empty kid", no + 1));
+            continue;
+        }
+
+        let Some(bytes) = decode_base64(key) else {
+            invalid.push(format!("kid {kid}: not base64"));
+            continue;
+        };
+
+        if bytes.len() != 32 {
+            invalid.push(format!("kid {kid}: {} bytes, an Ed25519 public key has 32", bytes.len()));
+            continue;
+        }
+
+        let x = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&bytes);
+        match DecodingKey::from_ed_components(&x) {
+            Ok(decoding_key) => {
+                if keys.insert(kid.to_string(), decoding_key).is_some() {
+                    invalid.push(format!("kid {kid}: repeated, the last one is used"));
+                }
+            }
+            Err(err) => invalid.push(format!("kid {kid}: {err}")),
+        }
+    }
+
+    (keys, invalid)
+}
+
+fn decode_base64(value: &str) -> Option<Vec<u8>> {
+    use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
+    [STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD]
+        .iter()
+        .find_map(|engine| engine.decode(value).ok())
+}
+
+fn join(items: &BTreeSet<String>) -> String {
+    items.iter().cloned().collect::<Vec<_>>().join(",")
+}
+
+fn now_seconds() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|x| x.as_secs())
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aws_lc_rs::{
+        rand::SystemRandom,
+        signature::{Ed25519KeyPair, KeyPair},
+    };
+    use jsonwebtoken::{EncodingKey, Header};
+    use serde::Serialize;
+
+    struct TestProvider;
+
+    #[async_trait::async_trait]
+    impl JwtSettingsProvider for TestProvider {
+        async fn get_jwt_settings(&self) -> JwtSettings {
+            JwtSettings::default()
+        }
+    }
+
+    struct TestKey {
+        pkcs8: Vec<u8>,
+        public: Vec<u8>,
+    }
+
+    fn new_key() -> TestKey {
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
+        let pair = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        TestKey {
+            pkcs8: pkcs8.as_ref().to_vec(),
+            public: pair.public_key().as_ref().to_vec(),
+        }
+    }
+
+    fn public_entry(kid: &str, key: &TestKey) -> String {
+        format!(
+            "{kid}={}",
+            base64::engine::general_purpose::STANDARD.encode(&key.public)
+        )
+    }
+
+    fn settings(public_keys: String) -> JwtSettings {
+        JwtSettings {
+            public_keys,
+            issuer: "prop-auth-alpha".to_string(),
+            audience: "prop-client-api".to_string(),
+            clock_leeway_seconds: 15,
+            max_lifetime_seconds: 600,
+        }
+    }
+
+    #[derive(Serialize)]
+    struct TestClaims<'s> {
+        iss: &'s str,
+        aud: &'s str,
+        sub: &'s str,
+        brand: &'s str,
+        sid: &'s str,
+        jti: &'s str,
+        iat: u64,
+        exp: u64,
+    }
+
+    fn claims(now: u64) -> TestClaims<'static> {
+        TestClaims {
+            iss: "prop-auth-alpha",
+            aud: "prop-client-api",
+            sub: "client-1",
+            brand: "brand-1",
+            sid: "session-1",
+            jti: "jti-1",
+            iat: now,
+            exp: now + 90,
+        }
+    }
+
+    fn header(kid: &str) -> Header {
+        let mut header = Header::new(Algorithm::EdDSA);
+        header.typ = Some(JWT_TYPE.to_string());
+        header.kid = Some(kid.to_string());
+        header
+    }
+
+    fn sign<T: Serialize>(header: &Header, claims: &T, key: &TestKey) -> String {
+        jsonwebtoken::encode(header, claims, &EncodingKey::from_ed_der(&key.pkcs8)).unwrap()
+    }
+
+    fn verifier_with(public_keys: &str) -> JwtVerifier {
+        let verifier = JwtVerifier::new(Arc::new(TestProvider));
+        verifier.apply_public_keys(public_keys);
+        verifier
+    }
+
+    fn check(verifier: &JwtVerifier, settings: &JwtSettings, token: &str) -> Result<VerifiedJwt, JwtRejection> {
+        verifier.verify_with(token, settings, now_seconds())
+    }
+
+    #[test]
+    fn a_valid_token_is_accepted() {
+        let key = new_key();
+        let settings = settings(public_entry("alpha-2026-12", &key));
+        let verifier = verifier_with(&settings.public_keys);
+
+        let token = sign(&header("alpha-2026-12"), &claims(now_seconds()), &key);
+
+        assert!(looks_like_jwt(&token));
+        assert_eq!(
+            check(&verifier, &settings, &token),
+            Ok(VerifiedJwt {
+                client_id: "client-1".to_string(),
+                brand_id: "brand-1".to_string(),
+                session_id: "session-1".to_string(),
+                kid: "alpha-2026-12".to_string(),
+            })
+        );
+    }
+
+    #[test]
+    fn hs256_signed_with_the_public_key_is_refused() {
+        let key = new_key();
+        let settings = settings(public_entry("k", &key));
+        let verifier = verifier_with(&settings.public_keys);
+
+        let mut header = Header::new(Algorithm::HS256);
+        header.typ = Some(JWT_TYPE.to_string());
+        header.kid = Some("k".to_string());
+        let token = jsonwebtoken::encode(
+            &header,
+            &claims(now_seconds()),
+            &EncodingKey::from_secret(&key.public).unwrap(),
+        )
+        .unwrap();
+
+        assert_eq!(check(&verifier, &settings, &token), Err(JwtRejection::Malformed));
+    }
+
+    #[test]
+    fn a_header_with_other_fields_or_type_is_refused() {
+        let key = new_key();
+        let settings = settings(public_entry("k", &key));
+        let verifier = verifier_with(&settings.public_keys);
+        let now = now_seconds();
+
+        let mut plain_jwt = header("k");
+        plain_jwt.typ = Some("JWT".to_string());
+        assert_eq!(
+            check(&verifier, &settings, &sign(&plain_jwt, &claims(now), &key)),
+            Err(JwtRejection::Malformed)
+        );
+
+        let mut with_jku = header("k");
+        with_jku.jku = Some("https://evil.example/keys".to_string());
+        assert_eq!(
+            check(&verifier, &settings, &sign(&with_jku, &claims(now), &key)),
+            Err(JwtRejection::Malformed)
+        );
+
+        let mut with_extra = header("k");
+        with_extra.extras.insert("b64", false);
+        assert_eq!(
+            check(&verifier, &settings, &sign(&with_extra, &claims(now), &key)),
+            Err(JwtRejection::Malformed)
+        );
+    }
+
+    #[test]
+    fn unknown_kid_and_foreign_key_are_refused() {
+        let key = new_key();
+        let other = new_key();
+        let settings = settings(public_entry("k", &key));
+        let verifier = verifier_with(&settings.public_keys);
+        let now = now_seconds();
+
+        assert_eq!(
+            check(&verifier, &settings, &sign(&header("other"), &claims(now), &key)),
+            Err(JwtRejection::UnknownKid)
+        );
+        assert_eq!(
+            check(&verifier, &settings, &sign(&header("k"), &claims(now), &other)),
+            Err(JwtRejection::BadSignature)
+        );
+    }
+
+    #[test]
+    fn time_checks() {
+        let key = new_key();
+        let settings = settings(public_entry("k", &key));
+        let verifier = verifier_with(&settings.public_keys);
+        let now = now_seconds();
+
+        let mut expired_within_leeway = claims(now - 100);
+        expired_within_leeway.exp = now - 10;
+        assert!(check(&verifier, &settings, &sign(&header("k"), &expired_within_leeway, &key)).is_ok());
+
+        let mut expired = claims(now - 200);
+        expired.exp = now - 30;
+        assert_eq!(
+            check(&verifier, &settings, &sign(&header("k"), &expired, &key)),
+            Err(JwtRejection::Expired)
+        );
+
+        let future = claims(now + 60);
+        assert_eq!(
+            check(&verifier, &settings, &sign(&header("k"), &future, &key)),
+            Err(JwtRejection::IatInFuture)
+        );
+
+        let mut ten_years = claims(now);
+        ten_years.exp = now + 10 * 365 * 24 * 3600;
+        assert_eq!(
+            check(&verifier, &settings, &sign(&header("k"), &ten_years, &key)),
+            Err(JwtRejection::LifetimeTooLong)
+        );
+    }
+
+    #[test]
+    fn issuer_audience_and_claims_are_checked() {
+        let key = new_key();
+        let settings = settings(public_entry("k", &key));
+        let verifier = verifier_with(&settings.public_keys);
+        let now = now_seconds();
+
+        let mut prod_token = claims(now);
+        prod_token.iss = "prop-auth-prod";
+        assert_eq!(
+            check(&verifier, &settings, &sign(&header("k"), &prod_token, &key)),
+            Err(JwtRejection::WrongIssuerOrAudience)
+        );
+
+        let mut other_audience = claims(now);
+        other_audience.aud = "backoffice";
+        assert_eq!(
+            check(&verifier, &settings, &sign(&header("k"), &other_audience, &key)),
+            Err(JwtRejection::WrongIssuerOrAudience)
+        );
+
+        let mut no_session = claims(now);
+        no_session.sid = "";
+        assert_eq!(
+            check(&verifier, &settings, &sign(&header("k"), &no_session, &key)),
+            Err(JwtRejection::Malformed)
+        );
+
+        #[derive(Serialize)]
+        struct WithoutSid<'s> {
+            iss: &'s str,
+            aud: &'s str,
+            sub: &'s str,
+            brand: &'s str,
+            iat: u64,
+            exp: u64,
+        }
+        let without_sid = WithoutSid {
+            iss: "prop-auth-alpha",
+            aud: "prop-client-api",
+            sub: "c",
+            brand: "b",
+            iat: now,
+            exp: now + 90,
+        };
+        assert_eq!(
+            check(&verifier, &settings, &sign(&header("k"), &without_sid, &key)),
+            Err(JwtRejection::Malformed)
+        );
+    }
+
+    #[test]
+    fn missing_settings_mean_not_configured() {
+        let key = new_key();
+        let token = sign(&header("k"), &claims(now_seconds()), &key);
+
+        let no_keys = settings(String::new());
+        assert_eq!(
+            check(&verifier_with(""), &no_keys, &token),
+            Err(JwtRejection::NotConfigured)
+        );
+
+        let mut no_issuer = settings(public_entry("k", &key));
+        no_issuer.issuer = String::new();
+        assert_eq!(
+            check(&verifier_with(&no_issuer.public_keys), &no_issuer, &token),
+            Err(JwtRejection::NotConfigured)
+        );
+    }
+
+    #[test]
+    fn a_broken_value_keeps_the_working_keys_and_a_removal_applies() {
+        let old = new_key();
+        let new = new_key();
+        let now = now_seconds();
+        let both = format!("{};{}", public_entry("old", &old), public_entry("new", &new));
+        let s = settings(both.clone());
+        let verifier = verifier_with(&both);
+        let old_token = sign(&header("old"), &claims(now), &old);
+        let new_token = sign(&header("new"), &claims(now), &new);
+
+        // A typo: no valid key at all → the working keys stay.
+        verifier.apply_public_keys("old=@@@;new");
+        assert!(check(&verifier, &s, &old_token).is_ok());
+        assert!(check(&verifier, &s, &new_token).is_ok());
+
+        // Emptied by mistake → the working keys stay as well.
+        verifier.apply_public_keys("");
+        assert!(check(&verifier, &s, &old_token).is_ok());
+
+        // Emergency rotation: the old key is removed and that applies at once.
+        verifier.apply_public_keys(&public_entry("new", &new));
+        assert_eq!(check(&verifier, &s, &old_token), Err(JwtRejection::UnknownKid));
+        assert!(check(&verifier, &s, &new_token).is_ok());
+    }
+
+    #[test]
+    fn public_keys_are_parsed_entry_by_entry() {
+        let key = new_key();
+        let url_safe = format!(
+            "k2={}",
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&key.public)
+        );
+        let raw = format!("{}; {} ;bad;k3=AAAA;=x", public_entry("k1", &key), url_safe);
+
+        let (keys, invalid) = parse_public_keys(&raw);
+
+        assert_eq!(keys.len(), 2);
+        assert!(keys.contains_key("k1") && keys.contains_key("k2"));
+        assert_eq!(invalid.len(), 3, "{invalid:?}");
+    }
+
+    #[test]
+    fn an_opaque_token_does_not_look_like_a_jwt() {
+        assert!(!looks_like_jwt("6f1c2d6e-2d0b-4b9e-9a51-0f6b1f3c2a10"));
+        assert!(looks_like_jwt("a.b.c"));
+        assert!(!looks_like_jwt("a.b.c.d"));
+    }
+}

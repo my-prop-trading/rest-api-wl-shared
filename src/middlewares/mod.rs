@@ -2,6 +2,10 @@
 mod auth_middleware;
 #[cfg(feature = "auth-middleware")]
 pub use auth_middleware::*;
+#[cfg(feature = "auth-middleware")]
+mod jwt;
+#[cfg(feature = "auth-middleware")]
+pub use jwt::*;
 mod auth_error_factory;
 mod auth_failed;
 mod get_session_token;
