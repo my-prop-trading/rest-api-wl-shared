@@ -99,7 +99,7 @@ impl HttpServerMiddleware for AuthSessionMiddleware {
                 return None;
             };
 
-            let Ok(verified) = jwt.verify(session_id).await else {
+            let Ok(verified) = jwt.verify_request(session_id, ctx).await else {
                 return None;
             };
 
