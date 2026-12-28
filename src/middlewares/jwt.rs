@@ -13,7 +13,12 @@
 //! removing a compromised key is never held back.
 //!
 //! Outcomes are counted and reported once a minute instead of logged per request: an expired
-//! token right before a refresh is routine.
+//! token right before a refresh is routine. A suspicious rejection (see
+//! [`JwtRejection::is_suspicious`]) is also logged on its own, as a Warning with the client's IP,
+//! the path and the kid and sub the token claims (unverified, read only after the token was
+//! refused, so they are what the sender wrote, never trusted). At most
+//! MAX_SUSPICIOUS_LOGS_PER_MINUTE such lines are written per report minute; the rest are counted
+//! as suppressed_suspicious_logs in the report. The token itself is never logged.
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -34,6 +39,13 @@ const MAX_TOKEN_LEN: usize = 4096;
 pub const JWT_TYPE: &str = "at+jwt";
 
 const REPORT_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Per report minute and process: enough to see who and from where, not enough to flood the log
+/// when someone sends forged tokens in bulk.
+const MAX_SUSPICIOUS_LOGS_PER_MINUTE: u32 = 20;
+
+/// Unverified values from a refused token are cut to this length before they are logged.
+const MAX_UNVERIFIED_VALUE_LEN: usize = 128;
 
 /// The settings line is repeated this often (besides start and every change): the rollout checks
 /// it from every service, and a long-running service must show it without a restart.
@@ -96,7 +108,10 @@ impl JwtRejection {
     }
 
     /// Never routine: a forged token, a key that is not deployed, or a clock that drifted.
-    fn is_suspicious(&self) -> bool {
+    /// Not suspicious: an expired token (routine before a refresh), a wrong issuer or audience
+    /// (the signature is ours, so it is a settings mismatch, not a forgery, and the counts show
+    /// it), malformed input (mostly noise, with nothing reliable to log) and missing settings.
+    pub fn is_suspicious(&self) -> bool {
         matches!(
             self,
             Self::UnknownKid | Self::BadSignature | Self::IatInFuture | Self::LifetimeTooLong
@@ -139,6 +154,63 @@ struct Stats {
     accepted_by_kid: HashMap<String, u64>,
     rejected: HashMap<JwtRejection, u64>,
     max_iat_skew_seconds: u64,
+    suspicious_logged: u32,
+    suppressed_suspicious_logs: u64,
+}
+
+impl Stats {
+    /// True while this report minute still has room for a suspicious-rejection line; otherwise
+    /// counts it as suppressed. The minute starts over when the report takes the stats.
+    fn allow_suspicious_log(&mut self) -> bool {
+        if self.suspicious_logged < MAX_SUSPICIOUS_LOGS_PER_MINUTE {
+            self.suspicious_logged += 1;
+            return true;
+        }
+        self.suppressed_suspicious_logs += 1;
+        false
+    }
+}
+
+/// What a suspicious rejection is logged with, apart from the request (IP, path).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SuspiciousRejection {
+    reason: JwtRejection,
+    kid_unverified: String,
+    sub_unverified: String,
+}
+
+/// Claims read without verification, only from a token already refused.
+#[derive(Deserialize)]
+struct UnverifiedClaims {
+    #[serde(default)]
+    sub: Option<String>,
+}
+
+/// None for a rejection that is not suspicious. The kid and sub come from the library's header
+/// decoding and its explicitly insecure claims decoding: whatever the sender wrote, cut short.
+fn describe_suspicious(token: &str, reason: JwtRejection) -> Option<SuspiciousRejection> {
+    if !reason.is_suspicious() {
+        return None;
+    }
+
+    let kid_unverified = jsonwebtoken::decode_header(token)
+        .ok()
+        .and_then(|header| header.kid)
+        .unwrap_or_default();
+    let sub_unverified = jsonwebtoken::dangerous::insecure_decode_claims::<UnverifiedClaims>(token)
+        .ok()
+        .and_then(|claims| claims.sub)
+        .unwrap_or_default();
+
+    Some(SuspiciousRejection {
+        reason,
+        kid_unverified: cut(&kid_unverified),
+        sub_unverified: cut(&sub_unverified),
+    })
+}
+
+fn cut(value: &str) -> String {
+    value.chars().take(MAX_UNVERIFIED_VALUE_LEN).collect()
 }
 
 pub struct JwtVerifier {
@@ -188,6 +260,35 @@ impl JwtVerifier {
 
         let result = self.verify_with(token, &settings, now_seconds());
         self.count(&result);
+        result
+    }
+
+    /// [`Self::verify`] for a request: a suspicious rejection is also logged with the client's
+    /// IP and the path (rate-limited, see the module docs).
+    pub async fn verify_request(
+        &self,
+        token: &str,
+        ctx: &service_sdk::my_http_server::HttpContext,
+    ) -> Result<VerifiedJwt, JwtRejection> {
+        let result = self.verify(token).await;
+
+        if let Err(reason) = &result {
+            if let Some(suspicious) = describe_suspicious(token, *reason) {
+                if self.stats.lock().unwrap().allow_suspicious_log() {
+                    LOGGER.write_warning(
+                        PROCESS,
+                        "Suspicious JWT rejected",
+                        LogEventCtx::new()
+                            .add("reason", suspicious.reason.as_str())
+                            .add("ip", crate::resolve_client_ip(ctx))
+                            .add("path", ctx.request.get_path().as_str())
+                            .add("kid_unverified", suspicious.kid_unverified)
+                            .add("sub_unverified", suspicious.sub_unverified),
+                    );
+                }
+            }
+        }
+
         result
     }
 
@@ -382,6 +483,12 @@ impl JwtVerifier {
         }
         if stats.max_iat_skew_seconds > 0 {
             ctx = ctx.add("max_iat_skew_seconds", stats.max_iat_skew_seconds.to_string());
+        }
+        if stats.suppressed_suspicious_logs > 0 {
+            ctx = ctx.add(
+                "suppressed_suspicious_logs",
+                stats.suppressed_suspicious_logs.to_string(),
+            );
         }
 
         if suspicious {
@@ -872,5 +979,60 @@ mod tests {
         assert!(!looks_like_jwt("6f1c2d6e-2d0b-4b9e-9a51-0f6b1f3c2a10"));
         assert!(looks_like_jwt("a.b.c"));
         assert!(!looks_like_jwt("a.b.c.d"));
+    }
+
+    #[test]
+    fn suspicious_logs_are_limited_per_minute_and_the_rest_counted() {
+        let mut stats = Stats::default();
+        for _ in 0..MAX_SUSPICIOUS_LOGS_PER_MINUTE {
+            assert!(stats.allow_suspicious_log());
+        }
+        assert!(!stats.allow_suspicious_log());
+        assert!(!stats.allow_suspicious_log());
+        assert_eq!(stats.suppressed_suspicious_logs, 2);
+
+        // The report takes the stats once a minute: the next minute starts over.
+        let mut next_minute = Stats::default();
+        assert!(next_minute.allow_suspicious_log());
+        assert_eq!(next_minute.suppressed_suspicious_logs, 0);
+    }
+
+    #[test]
+    fn a_suspicious_rejection_is_described_with_the_claimed_kid_and_sub() {
+        let key = new_key();
+        let token = sign(&header("forged-kid"), &claims(now_seconds()), &key);
+
+        let described = describe_suspicious(&token, JwtRejection::UnknownKid).unwrap();
+        assert_eq!(described.reason, JwtRejection::UnknownKid);
+        assert_eq!(described.kid_unverified, "forged-kid");
+        assert_eq!(described.sub_unverified, "client-1");
+        assert!(!format!("{described:?}").contains(&token));
+    }
+
+    #[test]
+    fn routine_rejections_are_not_described() {
+        let key = new_key();
+        let token = sign(&header("k"), &claims(now_seconds() - 200), &key);
+        for reason in [
+            JwtRejection::Expired,
+            JwtRejection::WrongIssuerOrAudience,
+            JwtRejection::Malformed,
+            JwtRejection::NotConfigured,
+        ] {
+            assert!(describe_suspicious(&token, reason).is_none());
+        }
+    }
+
+    #[test]
+    fn unverified_values_are_cut_and_garbage_gives_empty_values() {
+        let key = new_key();
+        let long_kid = "k".repeat(1000);
+        let token = sign(&header(&long_kid), &claims(now_seconds()), &key);
+        let described = describe_suspicious(&token, JwtRejection::BadSignature).unwrap();
+        assert_eq!(described.kid_unverified.len(), MAX_UNVERIFIED_VALUE_LEN);
+
+        let described = describe_suspicious("not.a.jwt", JwtRejection::BadSignature).unwrap();
+        assert_eq!(described.kid_unverified, "");
+        assert_eq!(described.sub_unverified, "");
     }
 }
